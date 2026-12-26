@@ -1,0 +1,101 @@
+"""Build the LTAFDB dataset in the format that S4ECG reads.
+
+One record = one patient. Each patient gets a random fold 1 to 5
+(3:1:1 split: folds 1-3 train, 4 validation, 5 test).
+
+Usage:
+    python scripts/prepare_ltafdb.py --raw path/to/ltafdb/1.0.0 --out data/ltafdb --s4ecg path/to/s4ecg-main
+"""
+import argparse
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import wfdb
+
+FS = 128                      # LTAFDB is sampled at 128 Hz, no resampling needed
+N_FOLDS = 5
+SEED = 42
+
+# Class ids. S4ECG reads lbl_itos[id] for the name of each class.
+RHYTHMS = {"(N": 0, "(AFIB": 1, "(AFL": 2, "(SVTA": 3}
+OTHER = 4                     # every other rhythm (SBR, AB, B, T, VT, IVR, ...) and no rhythm yet
+LBL_ITOS = np.array(["(N", "(AFIB", "(AFL", "(SVTA", "other"])
+
+
+def rhythm_labels(record_path, n_samples):
+    """One label per sample. A rhythm note holds until the next rhythm note."""
+    if hasattr(wfdb, "read_annotations"):          # wfdb 5 and newer
+        ann = wfdb.read_annotations(str(record_path), annotator="atr")
+    else:                                          # older wfdb
+        ann = wfdb.rdann(str(record_path), "atr")
+    labels = np.full(n_samples, OTHER, dtype=np.int64)
+    idx = [i for i, note in enumerate(ann.aux_note) if note.strip().startswith("(")]
+    for k, i in enumerate(idx):
+        start = int(ann.sample[i])
+        end = int(ann.sample[idx[k + 1]]) if k + 1 < len(idx) else n_samples
+        labels[start:min(end, n_samples)] = RHYTHMS.get(ann.aux_note[i].strip(), OTHER)
+    return labels
+
+
+def load_s4ecg_writer(s4ecg_dir):
+    """Load reformat_as_memmap from the S4ECG file directly.
+    The package __init__ imports torch, which this script does not need."""
+    path = Path(s4ecg_dir) / "clinical_ts" / "data" / "time_series_dataset_utils.py"
+    spec = importlib.util.spec_from_file_location("s4ecg_utils", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.reformat_as_memmap
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", required=True, help="folder with the LTAFDB .hea/.dat/.atr files")
+    ap.add_argument("--out", required=True, help="output folder, e.g. data/ltafdb")
+    ap.add_argument("--s4ecg", required=True, help="folder of the S4ECG code")
+    args = ap.parse_args()
+
+    reformat_as_memmap = load_s4ecg_writer(args.s4ecg)
+    out = Path(args.out)
+    tmp = out / "_tmp"
+    if out.exists():
+        shutil.rmtree(out)
+    tmp.mkdir(parents=True)
+
+    records = sorted(p.stem for p in Path(args.raw).glob("*.hea"))
+    if not records:
+        sys.exit(f"No .hea files in {args.raw}")
+    rng = np.random.default_rng(SEED)
+    folds = rng.permutation(np.arange(len(records)) % N_FOLDS + 1)
+
+    rows = []
+    counts = np.zeros(len(LBL_ITOS), dtype=np.int64)
+    for rec, fold in zip(records, folds):
+        record = wfdb.rdrecord(str(Path(args.raw) / rec), channels=[0])
+        assert record.fs == FS, f"{rec}: expected {FS} Hz, got {record.fs}"
+        signal = record.p_signal[:, :1].astype(np.float32)   # first channel only
+        labels = rhythm_labels(Path(args.raw) / rec, len(signal))
+        np.save(tmp / f"{rec}_data.npy", signal)
+        np.save(tmp / f"{rec}_label.npy", labels)
+        counts += np.bincount(labels, minlength=len(LBL_ITOS))
+        rows.append({"data": f"{rec}_data.npy", "label": f"{rec}_label.npy",
+                     "strat_fold": int(fold), "record": rec})
+
+    df = pd.DataFrame(rows)
+    reformat_as_memmap(df, out / "memmap.npy", fs=FS, channel_itos=np.array(["ECG"]),
+                       fs_annotation=FS, annotation=True, data_folder=tmp,
+                       delete_npys=True, df_as_parquet=False)
+    np.save(out / "lbl_itos.npy", LBL_ITOS)
+    shutil.rmtree(tmp)
+
+    print(f"Records: {len(records)}  fold sizes: {np.bincount(folds, minlength=N_FOLDS + 1)[1:].tolist()}")
+    for name, c in zip(LBL_ITOS, counts):
+        print(f"  {name:8s} {c:>12,d} samples")
+    print("Config: train_fold_ids [1,2,3]  val_fold_ids [4]  test_fold_ids [5]  label_filter [0,1,2]")
+
+
+if __name__ == "__main__":
+    main()
