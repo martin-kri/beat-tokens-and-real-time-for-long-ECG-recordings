@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Our project: no data, no trained models
+data/
+*.zip
+*.dat
+*.h5
+*.pt
+*.ckpt
