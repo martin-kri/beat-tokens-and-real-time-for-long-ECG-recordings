@@ -1,0 +1,65 @@
+#!/bin/bash
+#PBS -N s4ecg_ltafdb
+#PBS -q shortGPUQ
+#PBS -l select=1:ncpus=8:ngpus=1:mem=48gb:gpu_type=H100
+#PBS -l walltime=02:00:00
+#PBS -j oe
+# Full LTAFDB training (or 1-epoch H100 benchmark with -v EPOCHS=1).
+# Confirm queue name, max walltime (qstat -Qf), and gpu_type=H100 (pbsnodes) first.
+# If gpu_type=H100 is rejected, replace with :host=hpc3-g05-n01 (or g05-n02/g06-n01/g06-n02).
+# Submit from ~/beat-tokens-code:
+#   qsub -v PYTHON=$HOME/s4env/bin/python,EPOCHS=1 cluster/train_ltafdb.pbs
+
+cd "$PBS_O_WORKDIR"
+RUN=$PBS_O_WORKDIR/runs/ltafdb/$PBS_JOBID
+mkdir -p "$RUN"
+exec > "$RUN/log.txt" 2>&1
+set -eo pipefail
+
+PYTHON=${PYTHON:?submit with -v PYTHON=\$(which python)}
+S4ECG=${S4ECG:-$HOME/s4ecg}
+DATA=${DATA:-$HOME/beat-tokens/data/ltafdb}
+EPOCHS=${EPOCHS:-50}
+BATCH_SIZE=${BATCH_SIZE:-8}
+ACCUMULATE=${ACCUMULATE:-8}
+# Edit here rather than via qsub -v, because PBS splits -v values on commas.
+# Set LABEL_FILTER="" to drop the override and use the config default.
+LABEL_FILTER=${LABEL_FILTER:-[0,1,3]}
+
+export PATH=$(dirname "$PYTHON"):$PATH
+CUDA_MODULE=${CUDA_MODULE:-CUDA/12.6.0}
+if [ -n "$CUDA_MODULE" ]; then module load "$CUDA_MODULE"; fi
+
+# PBS does not assign a GPU: take the one with the least memory in use
+export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | sort -t, -k2 -n | head -1 | cut -d, -f1)
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+
+echo "host: $(hostname)  GPU: $CUDA_VISIBLE_DEVICES"
+echo "repo commit: $(git rev-parse --short HEAD)  s4ecg commit: $(git -C "$S4ECG" rev-parse --short HEAD)"
+echo "epochs=$EPOCHS  batch_size=$BATCH_SIZE  accumulate=$ACCUMULATE  label_filter=${LABEL_FILTER:-default}"
+nvidia-smi
+which g++ nvcc cmake || true
+
+# Verify pyKeOps CUDA/nvrtc bindings on the target GPU architecture
+python -u -c "import torch, pykeops; print(torch.__version__, torch.cuda.get_device_name(0)); pykeops.test_torch_bindings()"
+
+# GPU memory every 30 s, to check headroom at batch_size=8
+nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=timestamp,memory.used,utilization.gpu --format=csv -l 30 > "$RUN/gpu.csv" &
+SMI=$!
+trap 'kill $SMI 2>/dev/null || true' EXIT
+
+EXTRA_ARGS=()
+if [ -n "$LABEL_FILTER" ]; then
+    EXTRA_ARGS+=("data0.label_filter=$LABEL_FILTER")
+fi
+
+cd "$S4ECG"
+START=$(date +%s)
+python -u main.py --config-name=config_id_ltafdb \
+    data0.path="$DATA" \
+    "${EXTRA_ARGS[@]}" \
+    trainer.epochs="$EPOCHS" trainer.gpus=1 trainer.num_workers=4 \
+    base.batch_size="$BATCH_SIZE" trainer.accumulate="$ACCUMULATE" \
+    trainer.output_path="$RUN/output"
+echo "total seconds: $(( $(date +%s) - START ))"
