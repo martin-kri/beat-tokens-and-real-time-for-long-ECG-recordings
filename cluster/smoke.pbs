@@ -19,6 +19,7 @@ PYTHON=${PYTHON:?submit with -v PYTHON=\$(which python)}
 S4ECG=${S4ECG:-$HOME/s4ecg}
 DATA=${DATA:-$HOME/beat-tokens/data/ltafdb}
 export PATH=$(dirname "$PYTHON"):$PATH
+CUDA_MODULE=${CUDA_MODULE:-CUDA/12.6.0}
 if [ -n "$CUDA_MODULE" ]; then module load "$CUDA_MODULE"; fi
 
 # PBS does not assign a GPU: take the one with the least memory in use
@@ -57,5 +58,6 @@ START=$(date +%s)
 python -u main.py --config-name=config_id_ltafdb \
     data0.path="$RUN/data" "data0.label_filter=[0,1,3]" \
     trainer.epochs=1 trainer.gpus=1 trainer.num_workers=4 \
+    base.batch_size="${BATCH_SIZE:-8}" trainer.accumulate="${ACCUMULATE:-8}" \
     trainer.output_path="$RUN/output"
 echo "total seconds: $(( $(date +%s) - START ))"
