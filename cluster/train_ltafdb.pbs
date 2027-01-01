@@ -8,7 +8,10 @@
 # Confirm queue name, max walltime (qstat -Qf), and gpu_type=H100 (pbsnodes) first.
 # If gpu_type=H100 is rejected, replace with :host=hpc3-g05-n01 (or g05-n02/g06-n01/g06-n02).
 # Submit from ~/beat-tokens-code:
-#   qsub -v PYTHON=$HOME/s4env/bin/python,EPOCHS=1 cluster/train_ltafdb.pbs
+#   qsub -v PYTHON=$HOME/s4env/bin/python,EPOCHS=1,SKIP_TEST=true cluster/train_ltafdb.pbs
+# The final test costs about as much as 6 training epochs, so SKIP_TEST=true gives a fair time per epoch.
+# If a run hits the walltime, continue it with the same EPOCHS and the folder of the stopped run:
+#   qsub -v PYTHON=$HOME/s4env/bin/python,RESUME=runs/ltafdb/JOBID cluster/train_ltafdb.pbs
 
 cd "$PBS_O_WORKDIR"
 RUN=$PBS_O_WORKDIR/runs/ltafdb/$PBS_JOBID
@@ -20,10 +23,11 @@ PYTHON=${PYTHON:?submit with -v PYTHON=\$(which python)}
 S4ECG=${S4ECG:-$HOME/s4ecg}
 DATA=${DATA:-$HOME/beat-tokens/data/ltafdb}
 EPOCHS=${EPOCHS:-50}
+SKIP_TEST=${SKIP_TEST:-false}
 BATCH_SIZE=${BATCH_SIZE:-8}
 ACCUMULATE=${ACCUMULATE:-8}
 # Edit here rather than via qsub -v, because PBS splits -v values on commas.
-# Set LABEL_FILTER="" to drop the override and use the config default.
+# 0 = normal, 1 = AF, 3 = SVTA. LTAFDB has no flutter (2), and S4ECG scores a missing class as 0.5.
 LABEL_FILTER=${LABEL_FILTER:-[0,1,3]}
 
 export PATH=$(dirname "$PYTHON"):$PATH
@@ -37,7 +41,7 @@ export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 
 echo "host: $(hostname)  GPU: $CUDA_VISIBLE_DEVICES"
 echo "repo commit: $(git rev-parse --short HEAD)  s4ecg commit: $(git -C "$S4ECG" rev-parse --short HEAD)"
-echo "epochs=$EPOCHS  batch_size=$BATCH_SIZE  accumulate=$ACCUMULATE  label_filter=${LABEL_FILTER:-default}"
+echo "epochs=$EPOCHS  batch_size=$BATCH_SIZE  accumulate=$ACCUMULATE  label_filter=$LABEL_FILTER  skip_test=$SKIP_TEST"
 nvidia-smi
 which g++ nvcc cmake || true
 
@@ -50,15 +54,19 @@ SMI=$!
 trap 'kill $SMI 2>/dev/null || true' EXIT
 
 EXTRA_ARGS=()
-if [ -n "$LABEL_FILTER" ]; then
-    EXTRA_ARGS+=("data0.label_filter=$LABEL_FILTER")
+if [ -n "${RESUME:-}" ]; then
+    CKPT=$(find "$(realpath "$RESUME")" -name resume.ckpt | head -1)
+    if [ -z "$CKPT" ]; then echo "No resume.ckpt in $RESUME"; exit 1; fi
+    echo "resuming from $CKPT"
+    EXTRA_ARGS+=("trainer.resume='$CKPT'")
 fi
 
 cd "$S4ECG"
 START=$(date +%s)
-python -u main.py --config-name=config_id_ltafdb \
+python -u "$PBS_O_WORKDIR/scripts/run_s4ecg.py" --config-name=config_id_ltafdb \
     data0.path="$DATA" \
-    "${EXTRA_ARGS[@]}" \
+    "data0.label_filter=$LABEL_FILTER" "${EXTRA_ARGS[@]}" \
+    trainer.skip_test_after_fit="$SKIP_TEST" \
     trainer.epochs="$EPOCHS" trainer.gpus=1 trainer.num_workers=4 \
     base.batch_size="$BATCH_SIZE" trainer.accumulate="$ACCUMULATE" \
     trainer.output_path="$RUN/output"

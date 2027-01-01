@@ -1,0 +1,4 @@
+# Linux cannot run scripts with Windows line endings
+*.pbs text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

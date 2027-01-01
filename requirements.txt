@@ -1,5 +1,5 @@
 numpy
 pandas
-wfdb>=6.3
+wfdb>=6.3,<8
 scipy
 tqdm
